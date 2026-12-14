@@ -10,6 +10,8 @@ from docubridge_runtime import *  # noqa: F401,F403
 from docubridge_keyboards import *  # noqa: F401,F403
 from docubridge_flow_steps import format_track_message, _fmt_dt
 from docubridge_sheets import update_status_async
+from docubridge_referral import maybe_offer_referral, FINAL_STATUS
+from docubridge_source import partner_link, clean_code, ROUTE_KEYS, format_source_lines
 
 
 def is_admin(chat_id) -> bool:
@@ -55,21 +57,17 @@ def format_order_card(row: Dict, events) -> str:
         f"Оценка: {price}",
         f"Имя: {p.get('name', '—')}",
         f"Телефон: {p.get('phone', '—')}",
-        f"Источник: {p.get('ref') or p.get('start_payload') or '—'}",
+        f"Источник (первое касание): {p.get('source_key') or p.get('ref') or p.get('start_payload') or '—'}",
+        f"Последний вход по ссылке: {p.get('ref') or p.get('start_payload') or '—'}",
         "",
         format_track_message(row, events),
     ]
     return "\n".join(lines)
 
 
-def client_status_message(ticket: str, status: str, comment: Optional[str]) -> str:
-    msg = (
-        f"📦 Отправление {ticket}: новый статус — «{TRACK_STATUS_RU.get(status, status)}»."
-    )
-    if comment:
-        msg += f"\nКомментарий / трек-номер перевозчика: {comment}"
-    msg += "\nПодробнее: /track"
-    return msg
+def client_status_message(ticket: str, status: str, comment: Optional[str], lang: str = "ru") -> str:
+    from docubridge_next_steps import client_status_message as _msg
+    return _msg(ticket, status, comment, lang)
 
 
 def apply_status_change(ticket: str, status_raw: str, comment: Optional[str] = None):
@@ -90,7 +88,9 @@ def apply_status_change(ticket: str, status_raw: str, comment: Optional[str] = N
     status_ru = TRACK_STATUS_RU[status]
     client_note = ""
     try:
-        bot.send_message(int(row["chat_id"]), client_status_message(row["ticket"], status, comment))
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        lang = (payload or {}).get("lang") or "ru"
+        bot.send_message(int(row["chat_id"]), client_status_message(row["ticket"], status, comment, lang))
         client_note = "клиент уведомлён"
     except Exception as e:
         print(f"[ADMIN status] client notify error: {e}")
@@ -99,6 +99,12 @@ def apply_status_change(ticket: str, status_raw: str, comment: Optional[str] = N
         update_status_async(row["ticket"], status_ru, comment)
     except Exception as e:
         print(f"[Sheets] status hook error: {e}")
+    if status == FINAL_STATUS:
+        try:   # referral link, once per ticket; never affects the status change
+            if maybe_offer_referral(row):
+                client_note += ", ссылка для знакомых отправлена"
+        except Exception as e:
+            print(f"[Referral] hook error: {e}")
     return True, f"✅ {row['ticket']}: «{status_ru}» ({client_note})."
 
 
@@ -142,10 +148,98 @@ def admin_status(message):
     bot.send_message(message.chat.id, msg if ok else msg + "\n\n" + STATUS_USAGE)
 
 
+# «Документы получены — запросить оплату». The existing statuses do not say «arrived in
+# Bratislava / at the Moscow agent» unambiguously, so this is a separate admin action:
+# button under the lead card (st:<ticket>:payreq) and /payreq DB1234.
+PAYREQ_CB_STATUS = "payreq"
+
+
+def request_payment(ticket: str):
+    """Send the client «документы поступили — нужна оплата» + details of the chosen currency
+    (or the currency choice / fallback). Returns (ok, message_for_admin). No status change."""
+    import docubridge_next_steps as ns
+    import docubridge_db_notify as ndb
+    import docubridge_lang as lang_mod
+    ticket = (ticket or "").strip().upper()
+    if not is_valid_ticket_format(ticket):
+        return False, "Неверный номер. Формат: DB1234"
+    row = ndb.get_order_pay_info(ticket)
+    if not row:
+        return False, f"Заявка {ticket} не найдена (или БД недоступна)."
+    payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+    chat_id = int(row["chat_id"])
+    lang = lang_mod.norm(payload.get("lang") or lang_mod.get_lang(chat_id))
+    cur = row.get("pay_currency")
+    text = ns.payment_request_text(row["ticket"], payload, cur, lang)
+    kb = (ns.after_payment_keyboard(row["ticket"], lang) if cur
+          else ns.currency_keyboard(row["ticket"], with_actions=False, lang=lang))
+    try:
+        bot.send_message(chat_id, text, reply_markup=kb)
+    except Exception as e:
+        print(f"[ADMIN payreq] client notify error: {e}")
+        return False, f"Не удалось отправить клиенту просьбу об оплате по {row['ticket']}."
+    if ndb.mark_pay_requested(row["ticket"]) is not True:
+        print(f"[ADMIN payreq] {row['ticket']}: pay_requested_at not stored")
+        not_saved = "\n⚠️ Отметка «оплата запрошена» не сохранена в БД — реквизиты по кнопке валюты клиент не получит, пришлите вручную."
+    else:
+        not_saved = ""
+    if cur and not ns.pcfg.payment_text_for(cur):
+        note = f"⚠️ {row['ticket']}: клиент выбрал {cur}, реквизитов нет, пришлите вручную"
+    else:
+        note = ""
+    who = f"валюта: {cur}" if cur else "валюта не выбрана — клиенту показан выбор валюты"
+    msg = f"✅ {row['ticket']}: клиенту отправлена просьба об оплате ({who})."
+    return True, msg + (f"\n{note}" if note else "") + not_saved
+
+
+@bot.message_handler(commands=["payreq"], func=lambda m: is_admin(m.chat.id))
+def admin_payreq(message):
+    parts = (message.text or "").split()
+    if len(parts) < 2:
+        bot.send_message(message.chat.id, "Использование: /payreq DB1234 — документы получены, запросить оплату")
+        return
+    ok, msg = request_payment(parts[1])
+    bot.send_message(message.chat.id, msg)
+
+
 def can_press_status(user_id) -> bool:
     """By the presser's user id (not the chat): admin + LEADS_MANAGER_IDS."""
     from docubridge_notify import can_manage
     return is_admin(user_id) or can_manage(user_id)
+
+
+KNOWN_COMMANDS.add("partnerlink")   # not «unknown» for the catch-all handler
+
+PARTNERLINK_USAGE = (
+    "Использование: /partnerlink <код> [маршрут]\n"
+    "Код — латиница, цифры, _ и -, например: acme-notary\n"
+    "Маршрут (необязательно): " + ", ".join(ROUTE_KEYS) + " — бот сразу откроет расчёт по маршруту.\n"
+    "Пример: /partnerlink acme-notary ua_ru"
+)
+
+
+def partnerlink_reply(args) -> str:
+    """args: words after the command. Returns the text for the manager."""
+    if not args:
+        return PARTNERLINK_USAGE
+    code = clean_code(args[0])
+    route = args[1].strip().lower() if len(args) > 1 else None
+    if not code or (route and route not in ROUTE_KEYS):
+        return "Неверный код или маршрут.\n\n" + PARTNERLINK_USAGE
+    try:
+        link = partner_link(code, route)
+    except ValueError:
+        return "Ссылка не помещается в лимит Telegram (start до 64 символов). Возьмите код короче.\n\n" + PARTNERLINK_USAGE
+    return (f"Партнёрская ссылка «{code}»:\n{link}\n\n"
+            f"Метка в статистике: partner_{code}. Статистика — /stats (блок «Источники»).")
+
+
+@bot.message_handler(commands=["partnerlink"],
+                     func=lambda m: getattr(m.chat, "type", "private") == "private"
+                     and can_press_status(getattr(m.from_user, "id", None)))
+def admin_partnerlink(message):
+    args = (message.text or "").split()[1:]
+    bot.send_message(message.chat.id, partnerlink_reply(args), disable_web_page_preview=True)
 
 
 @bot.callback_query_handler(func=lambda c: (c.data or "").startswith(STATUS_CB_PREFIX + ":"))
@@ -160,7 +254,10 @@ def admin_status_button(call):
     except ValueError:
         bot.answer_callback_query(call.id, "Некорректные данные")
         return
-    ok, msg = apply_status_change(ticket, status)
+    if status == PAYREQ_CB_STATUS:
+        ok, msg = request_payment(ticket)
+    else:
+        ok, msg = apply_status_change(ticket, status)
     bot.answer_callback_query(call.id, msg[:190])
     if call.message:
         if getattr(call.message.chat, "type", "private") != "private":
@@ -206,15 +303,20 @@ def format_stats(periods, detail) -> str:
             f"За {st['days']} дн.: стартов {st['starts']} (чатов {st['start_chats']}), "
             f"заявок {st['orders']}{extra}, конверсия {conv}{rem}"
         )
+        lines.append(f"лиды с сайта: {st.get('site_leads', 0)} (за {st['days']} дн.)")
     d = detail["days"]
     lines += ["", f"Старты по меткам ({d} дн.):"]
     lines += [f"• {p}: {n}" for p, n in detail["by_payload"]] or ["• —"]
+    src_lines = format_source_lines(detail.get("by_source") or [], d)
+    if src_lines:
+        lines += [""] + src_lines
     lines += ["", f"Заявки по маршрутам ({d} дн.):"]
     lines += [f"• {r}: {n}" for r, n in detail["by_route"]] or ["• —"]
     lines += ["", f"Где сейчас пользователи (последний шаг, активность за {d} дн.):"]
     lines += [f"• {STATE_LABELS_RU.get(s, s)}: {n}" for s, n in detail["by_state"]] or ["• —"]
     lines += ["", "Старты учитываются с момента включения логирования /start; "
-                  "конверсия = заявки чатов с залогированным стартом / чаты со стартом."]
+                  "конверсия = заявки чатов с залогированным стартом / чаты со стартом. "
+                  "Расчёты и «оффер» по источникам считаются с момента выхода учёта источников."]
     return "\n".join(lines)
 
 

@@ -181,7 +181,7 @@ class TestBackAndManager(FunnelBase):
 
 class TestOffStepQuestions(FunnelBase):
     def test_question_on_city_answers_and_keeps_buttons(self):
-        self.to_quote(); self.say(m.BTN_APPLY, "а как оплатить?")
+        self.to_quote(); self.say(m.BTN_APPLY, "а это надёжно?")
         self.assertEqual(self.state(), "ask_from_city")
         self.assertNotIn("from_city", self.data())
         text, kb = self.last()
@@ -192,7 +192,8 @@ class TestOffStepQuestions(FunnelBase):
     def test_price_question_on_name_canned(self):
         self.to_quote(); self.say(m.BTN_APPLY, "Киев", "Минск", "сколько стоит?")
         self.assertEqual(self.state(), "ask_name")
-        self.assertIn("€140", self.last()[0])
+        self.assertIn("стоимость бот покажет в расчёте", self.last()[0])
+        self.assertNotIn("€", self.last()[0])
         self.fai_m.assert_not_called()
 
     def test_question_on_phone_and_quote_and_confirm(self):
@@ -251,9 +252,12 @@ class TestEditAndFinish(FunnelBase):
         with mock.patch.object(fpost, "create_shipment", return_value="DB777"), \
                 mock.patch.object(fpost, "notify_admin_lead"), mock.patch.object(fpost, "export_shipment_async"):
             self.say(m.BTN_CONFIRM)
-        t = self.last()[0]
-        for w in ("DB777", "Что дальше", "Менеджер свяжется", "+380671234567", "/track"):
+        t = self.sent[-3][0]
+        for w in ("DB777", "Что дальше", "Оплата", "Передача документов", "/track"):
             self.assertIn(w, t)
+        self.assertNotIn("€", t)
+        self.assertNotIn("Менеджер свяжется", t)
+        self.assertIn("DB777", self.last()[0])
         self.assertEqual(self.state(), "completed")
 
     def test_legacy_chat_without_doc_goes_to_doc_then_summary(self):
@@ -372,13 +376,14 @@ class TestStatsConversion(unittest.TestCase):
     def test_stats_sql_has_tracked_and_reminders(self):
         import docubridge_db_stats as ds
         conn = mock.MagicMock(); cur = conn.cursor.return_value
-        cur.fetchall.side_effect = [[(5, 4)], [], [(2,)], [(1,)], [(0,)], [], []]
+        cur.fetchall.side_effect = [[(5, 4)], [], [(2,)], [(1,)], [(0,)], [], [], [(3,)]]
         with mock.patch.object(ds, "DB_URL", "postgres://x"), \
                 mock.patch.object(ds, "get_conn", return_value=conn), mock.patch.object(ds, "return_conn"):
             r = ds.get_funnel_stats(7)
-        self.assertEqual((r["orders"], r["orders_tracked"], r["reminders"]), (2, 1, 0))
+        self.assertEqual((r["orders"], r["orders_tracked"], r["reminders"], r["site_leads"]), (2, 1, 0, 3))
         sqls = " ".join(c.args[0] for c in cur.execute.call_args_list)
         self.assertIn("EXISTS (SELECT 1 FROM start_events e", sqls)
+        self.assertIn("FROM site_leads", sqls)
 
 
 if __name__ == "__main__":

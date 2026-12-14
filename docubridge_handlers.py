@@ -16,14 +16,18 @@ from docubridge_runtime import *  # noqa: F401,F403
 from docubridge_keyboards import *  # noqa: F401,F403
 from docubridge_flow import *  # noqa: F401,F403
 from docubridge_funnel import prompt_step
+from docubridge_source import parse_start_payload
 from docubridge_reminders import start_reminder_thread, reminder_health
 from docubridge_sheets import start_sheets_thread, sheets_health
 import docubridge_admin as _admin  # noqa: F401  (registers admin handlers before catch-all)
 from docubridge_admin import *  # noqa: F401,F403
 import docubridge_broadcast as _broadcast  # noqa: F401  (/broadcast_stuck + its buttons, before catch-all)
 import docubridge_notify as _notify  # noqa: F401  (/chatid, /digest, my_chat_member, before catch-all)
+import docubridge_handoff as _handoff  # noqa: F401  (attachments, «Что дальше» buttons)
 from docubridge_notify import start_notify_thread, notify_health, update_allowed
 from docubridge_db_notify import ensure_notify_tables
+import docubridge_site_leads as _site_leads  # noqa: F401  (/sitelead, /siteleadstatus)
+from docubridge_site_leads import ensure_site_leads_tables
 
 # ------------ Handlers ------------
 
@@ -33,11 +37,15 @@ def start(message):
     ref = parts[1].strip() if len(parts) > 1 else None
     action = resolve_start_payload(ref)
     username = getattr(getattr(message, "from_user", None), "username", None)
+    link = parse_start_payload(ref)
     print(
         f"[Start] chat_id={message.chat.id} payload={ref or '-'} "
-        f"username={('@' + username) if username else '-'} kind={action.get('kind')}"
+        f"username={('@' + username) if username else '-'} kind={action.get('kind')} "
+        f"source={link.source_key} source_kind={link.source_kind} route={link.route_key or '-'}"
     )
     record_start_event(message.chat.id, ref, username)
+    lang_code = getattr(getattr(message, "from_user", None), "language_code", None)
+    record_first_touch(message.chat.id, ref, lang_code)
 
     if action.get("kind") == "route":
         start_send_flow(
@@ -54,7 +62,10 @@ def start(message):
         data["ref"] = ref
         data["start_payload"] = ref
     set_state(message.chat.id, "greeting", data)
-    send_hub(message.chat.id, from_showcase=bool(ref and action.get("kind") == "menu"))
+    # «Вы пришли с витрины» only for the old site links; ads/groups/partners/refs get the plain menu
+    showcase_kinds = {"showcase", "site", "seo", "unknown"}
+    send_hub(message.chat.id, from_showcase=bool(ref and action.get("kind") == "menu"
+                                                 and link.source_kind in showcase_kinds))
 
 
 def send_hub(chat_id: int, from_showcase: bool = False):
@@ -187,7 +198,8 @@ def any_text(message):
         send_fallback(message.chat.id)
         return
     handle_answer(message.chat.id, message.text or "",
-                  tg_name=profile_name(getattr(message, "from_user", None)))
+                  tg_name=profile_name(getattr(message, "from_user", None)),
+                  user=getattr(message, "from_user", None))
 
 
 # ------------ Webhook ------------
@@ -383,7 +395,7 @@ def ensure_started(force: bool = False) -> dict:
         return startup_status()  # another thread is starting right now
     try:
         if _startup["pid"] != pid:
-            _startup.update(pid=pid, tables=False, webhook=False, notify=False, last_try=0.0)
+            _startup.update(pid=pid, tables=False, webhook=False, notify=False, site_leads=False, last_try=0.0)
         now = time.time()
         if not force and now - _startup["last_try"] < STARTUP_RETRY_S:
             return startup_status()
@@ -414,6 +426,11 @@ def ensure_started(force: bool = False) -> dict:
                 _startup["notify"] = ensure_notify_tables()
             except Exception as e:
                 print(f"[Startup] notify tables error: {e}")
+        if _startup["tables"] and not _startup.get("site_leads"):
+            try:
+                _startup["site_leads"] = ensure_site_leads_tables()
+            except Exception as e:
+                print(f"[Startup] site_leads tables error: {e}")
         try:
             if _startup.get("notify"):
                 start_notify_thread()   # lead notify outbox + daily digest

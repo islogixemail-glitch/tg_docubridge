@@ -5,6 +5,8 @@ import re
 import secrets
 from typing import Optional, Dict, Tuple, List
 
+from docubridge_source import parse_start_payload
+
 ALLOWED_ROUTES = [
     ("Украина", "Россия"),
     ("Украина", "Беларусь"),
@@ -36,7 +38,7 @@ START_PAYLOAD_ROUTES = {
 
 
 HUB_CB_PREFIX = "hub"
-KNOWN_COMMANDS = {"start", "help", "track", "menu", "reset", "ai", "orders", "order", "status", "stats"}
+KNOWN_COMMANDS = {"start", "help", "track", "menu", "reset", "ai", "orders", "order", "status", "stats", "payreq"}
 BOTFATHER_COMMANDS = [
     ("start", "Главное меню и выбор маршрута"),
     ("help", "Справка: что делает бот и как получить расчёт"),
@@ -78,6 +80,10 @@ def is_unknown_command(text: Optional[str]) -> bool:
     return name is not None and name not in KNOWN_COMMANDS
 
 
+# Admin/group commands registered outside the client funnel (safe to extend).
+KNOWN_COMMANDS.update({"sitelead", "siteleadstatus"})
+
+
 def looks_like_question(text: Optional[str]) -> bool:
     """Heuristic: real question worth sending to AI vs. gibberish."""
     s = (text or "").strip()
@@ -107,17 +113,17 @@ def normalize_start_payload(payload: Optional[str]) -> str:
 def resolve_start_payload(payload: Optional[str]) -> Dict:
     """Map /start deep-link payload to an action.
 
+    The payload may be a route (ua_ru), a traffic source (tg_ads_3, partner_x …) or both
+    (ua_ru__tg_ads_3) — see docubridge_source. Only the route decides the action.
+
     Returns:
       {"kind": "welcome"} — bare /start
-      {"kind": "menu"} — dokumenty or unknown (caller still saves ref)
+      {"kind": "menu"} — source-only, dokumenty or unknown (caller still saves ref)
       {"kind": "route", "from_country", "to_country", "role"} — open quote-first on route
     """
-    key = normalize_start_payload(payload)
-    if not key:
+    if not normalize_start_payload(payload):
         return {"kind": "welcome"}
-    if key == "dokumenty":
-        return {"kind": "menu"}
-    route = START_PAYLOAD_ROUTES.get(key)
+    route = START_PAYLOAD_ROUTES.get(parse_start_payload(payload).route_key or "")
     if route:
         return {
             "kind": "route",
@@ -238,8 +244,7 @@ def is_step_question(text: Optional[str]) -> bool:
 def route_offer_text(from_country: str, to_country: str) -> str:
     return (
         f"Маршрут: {from_country} → {to_country}\n\n"
-        f"📦 Доставка бумажных документов — от €{PRICE_ORDINARY_EUR} "
-        f"(конверт до {ENVELOPE_MAX_G} г).\n"
+        f"📦 Доставка бумажных документов в конверте до {ENVELOPE_MAX_G} г.\n"
         f"⏱ Срок: ~{ETA_RANGE} рабочих дней.\n"
         "❌ Не принимаем: паспорта, ID-карты, военные билеты.\n\n"
         "Нажмите «Рассчитать точно» — 2 коротких вопроса кнопками, "
@@ -249,7 +254,7 @@ def route_offer_text(from_country: str, to_country: str) -> str:
 
 def step_question_answer() -> str:
     return (
-        f"Коротко: от €{PRICE_ORDINARY_EUR} за конверт до {ENVELOPE_MAX_G} г, "
+        f"Коротко: стоимость бот покажет в расчёте (кнопка «Рассчитать точно»), "
         f"срок ~{ETA_RANGE} рабочих дней; "
         "больше 0,5 кг — по согласованию. Паспорта, ID-карты и военные билеты не принимаем."
     )
