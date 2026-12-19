@@ -217,6 +217,7 @@ def deliver(ticket: str, channel: str, chat_id: int, payload: Dict, created_at=N
             return "failed"
         delay = float(retry_after) if retry_after else _backoff(attempt)
         ndb.finish_notify(ticket, channel, "retry", error=err, retry_in_s=delay)
+        _note_retry(delay)
         print(f"[NOTIFY] {ticket} {channel} attempt {attempt} failed: {err} — retry in {delay:.0f}s")
         return "retry"
 
@@ -228,6 +229,8 @@ def _enqueue_and_deliver(ticket: str, chat_id: int, payload: Dict):
             deliver(ticket, ch, chat_id, payload)
     except Exception as e:  # the loop will pick it up
         print(f"[NOTIFY] first attempt error {ticket}: {e}")
+        _note_retry(60)
+        wake_notify_worker()
 
 
 def _spawn(target, *args):
@@ -416,17 +419,86 @@ _thread = None
 _thread_pid = None
 
 
+# Neon Free: the loop must not query Postgres every minute. It runs
+#  * at once when wake_notify_worker() is called (new lead / failed first attempt),
+#  * when a scheduled retry becomes due (_note_retry, in-memory),
+#  * at the local digest hour,
+#  * otherwise only every NOTIFY_LOOP_S (default 1800 s) as a safety sweep.
+_wake = threading.Event()
+_retry_lock = threading.Lock()
+_retry_due = {"at": None}     # time.monotonic() of the earliest in-memory retry
+
+
+def wake_notify_worker():
+    """Make the background loop run now (no DB access here)."""
+    _wake.set()
+
+
+def _note_retry(delay_s) -> None:
+    try:
+        at = time.monotonic() + max(1.0, float(delay_s))
+    except Exception:
+        at = time.monotonic() + 60.0
+    with _retry_lock:
+        if _retry_due["at"] is None or at < _retry_due["at"]:
+            _retry_due["at"] = at
+
+
+def _seconds_to_digest(now: Optional[datetime] = None) -> Optional[float]:
+    """Seconds until the next digest is due (memory only); None if digest is off."""
+    if not ncfg.digest_enabled():
+        return None
+    from datetime import timedelta
+    local = (now or _now()).astimezone(ncfg.digest_tz())
+    hour = ncfg.digest_hour()
+    if _digest_done["day"] == local.date() and _digest_done["pid"] == os.getpid():
+        nxt = (local + timedelta(days=1)).replace(hour=hour, minute=0, second=5, microsecond=0)
+    elif local.hour < hour:
+        nxt = local.replace(hour=hour, minute=0, second=5, microsecond=0)
+    else:
+        return 0.0
+    return max(0.0, (nxt - local).total_seconds())
+
+
+def next_wait_s(now: Optional[datetime] = None) -> float:
+    wait = float(ncfg.loop_period_s())
+    with _retry_lock:
+        at = _retry_due["at"]
+    if at is not None:
+        wait = min(wait, max(1.0, at - time.monotonic()))
+    d = _seconds_to_digest(now)
+    if d is not None:
+        wait = min(wait, max(1.0, d))
+    return wait
+
+
+def _take_due_retry() -> None:
+    with _retry_lock:
+        if _retry_due["at"] is not None and _retry_due["at"] <= time.monotonic():
+            _retry_due["at"] = None
+
+
+def _wait(timeout: float) -> bool:      # patched in tests
+    return _wake.wait(timeout)
+
+
+def _loop_once():
+    _wake.clear()
+    _take_due_retry()
+    try:
+        process_due_once()
+    except Exception as e:
+        print(f"[NOTIFY] loop error: {e}")
+    try:
+        maybe_send_digest()
+    except Exception as e:
+        print(f"[DIGEST] loop error: {e}")
+
+
 def _loop():
     while True:
-        try:
-            process_due_once()
-        except Exception as e:
-            print(f"[NOTIFY] loop error: {e}")
-        try:
-            maybe_send_digest()
-        except Exception as e:
-            print(f"[DIGEST] loop error: {e}")
-        _sleep(ncfg.loop_period_s())
+        _loop_once()
+        _wait(next_wait_s())
 
 
 def start_notify_thread():

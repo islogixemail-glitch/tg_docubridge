@@ -8,6 +8,8 @@ Env (optional):
 
 The reminder is a short message with «▶️ Продолжить» / «💬 Есть вопрос»; the step itself is sent
 again only when «Продолжить» is pressed (docubridge_funnel.reminder_go_cb).
+  DOCUBRIDGE_REMIND_CHECK_S=1800  — loop period (Neon Free: keep the DB asleep)
+
 Quiet hours: a reminder that would go out 21:00–09:00 Europe/Kyiv waits until 10:00 Kyiv.
 """
 import os
@@ -24,7 +26,8 @@ from docubridge_quote_texts import reminder_text, BTN_REMIND_GO, BTN_REMIND_ASK,
 
 REMIND_AFTER_MIN = int(os.getenv("DOCUBRIDGE_REMIND_AFTER_MIN", "90") or 90)
 REMIND_MAX_AGE_H = 48  # older stuck chats (e.g. the old city-first funnel) are never pinged
-CHECK_EVERY_S = 300
+# Neon Free: check rarely (default 30 min) and never touch the DB in quiet hours.
+CHECK_EVERY_S = max(60, int(os.getenv("DOCUBRIDGE_REMIND_CHECK_S", "1800") or 1800))
 QUIET_FROM_H = 21     # Europe/Kyiv: no reminders from 21:00 …
 QUIET_TO_H = 9        # … until 09:00; those that fell into the night go out at RESUME_H
 RESUME_H = 10
@@ -84,7 +87,7 @@ def reminders_enabled() -> bool:
 def run_reminders_once(now: Optional[datetime] = None) -> int:
     """Send due reminders; returns how many were sent."""
     now = now or _now()
-    if in_quiet_hours(now):
+    if in_quiet_hours(now):   # checked in memory BEFORE any DB call: Neon stays asleep at night
         return 0          # nothing is claimed: the chats stay candidates and go out at 10:00 Kyiv
     sent = 0
     for row in find_reminder_candidates(REMIND_STATES, REMIND_AFTER_MIN, REMIND_MAX_AGE_H):
