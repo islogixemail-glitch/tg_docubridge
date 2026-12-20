@@ -92,7 +92,7 @@ def outbox_enabled() -> bool:
 
 
 def loop_period_s() -> int:
-    return max(5, _int("NOTIFY_LOOP_S", 60))
+    return max(5, _int("NOTIFY_LOOP_S", 1800))
 
 
 def max_attempts() -> int:

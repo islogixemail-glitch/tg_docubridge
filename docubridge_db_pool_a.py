@@ -19,6 +19,10 @@
   dead ones are discarded. A connection that dies within the idle window fails
   the statement with OperationalError → db_run() retries once on a fresh one.
 * connect_timeout + keepalives for the external Postgres.
+* Neon Free: no background pings. Idle connections are closed after
+  DB_POOL_IDLE_CLOSE_S by a one-shot timer (prune_idle_connections) so Neon can
+  auto-suspend; the next request opens a fresh connection (cold start is covered
+  by connect_timeout and db_run's retry).
 """
 import os
 import threading
@@ -35,6 +39,10 @@ DB_CONNECT_TIMEOUT_S = int(os.getenv("DB_CONNECT_TIMEOUT", "10") or 10)
 DB_STATEMENT_TIMEOUT_MS = int(os.getenv("DB_STATEMENT_TIMEOUT_MS", "15000") or 15000)
 DB_POOL_MAX = int(os.getenv("DB_POOL_MAX", "5") or 5)
 DB_PING_IDLE_S = float(os.getenv("DB_PING_IDLE_S", "60") or 60)
+# Neon scale-to-zero: idle pooled connections are CLOSED after this many seconds
+# (one-shot timer, no queries), so nothing holds the compute awake; a connection
+# idle longer than this is never reused (no ping on a possibly dead socket).
+DB_POOL_IDLE_CLOSE_S = float(os.getenv("DB_POOL_IDLE_CLOSE_S", "120") or 120)
 RETRYABLE_DB_ERRORS = (psycopg2.OperationalError, psycopg2.InterfaceError)
 
 _lock = threading.RLock()
@@ -192,7 +200,11 @@ def get_conn():
                 return conn
         else:
             last = _last_used.get(id(conn))
-            if last is None or time.monotonic() - last <= DB_PING_IDLE_S or _ping(conn):
+            idle = None if last is None else time.monotonic() - last
+            if idle is not None and idle > DB_POOL_IDLE_CLOSE_S:
+                discard_conn(conn)          # stale after Neon suspend: reconnect, no ping
+                continue
+            if idle is None or idle <= DB_PING_IDLE_S or _ping(conn):
                 return conn
         discard_conn(conn)
     print("[DB] All connection attempts failed")
@@ -222,6 +234,7 @@ def return_conn(conn):
         if connection_pool is not None and _pool_pid == os.getpid():
             _last_used[id(conn)] = time.monotonic()
             connection_pool.putconn(conn)
+            _schedule_prune()
         else:
             conn.close()
     except Exception as e:
@@ -230,6 +243,56 @@ def return_conn(conn):
             conn.close()
         except Exception:
             pass
+
+
+_prune = {"timer": None}
+
+
+def prune_idle_connections(max_idle_s: Optional[float] = None) -> int:
+    """Close pooled connections idle longer than max_idle_s. No queries are sent.
+    Returns how many were closed; reschedules itself while idle ones remain."""
+    max_idle_s = DB_POOL_IDLE_CLOSE_S if max_idle_s is None else max_idle_s
+    closed = 0
+    with _lock:
+        _prune["timer"] = None
+        p = connection_pool if _pool_pid == os.getpid() else None
+        if p is None:
+            return 0
+        now = time.monotonic()
+        idle = list(getattr(p, "_pool", []) or [])
+        for conn in idle:
+            last = _last_used.get(id(conn))
+            if last is not None and now - last < max_idle_s:
+                continue
+            try:
+                p._pool.remove(conn)
+            except ValueError:
+                continue
+            _last_used.pop(id(conn), None)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            closed += 1
+        remaining = bool(getattr(p, "_pool", None))
+    if closed:
+        print(f"[DB] closed {closed} idle connection(s) — Neon may suspend")
+    if remaining:
+        _schedule_prune()
+    return closed
+
+
+def _schedule_prune():
+    """One daemon timer at a time; it only closes sockets, never queries."""
+    if DB_POOL_IDLE_CLOSE_S <= 0:
+        return
+    with _lock:
+        if _prune["timer"] is not None:
+            return
+        t = threading.Timer(DB_POOL_IDLE_CLOSE_S + 1, prune_idle_connections)
+        t.daemon = True
+        _prune["timer"] = t
+    t.start()
 
 
 def db_run(label: str, fn: Callable[[Any], Any], default: Any = None, retry: bool = True,

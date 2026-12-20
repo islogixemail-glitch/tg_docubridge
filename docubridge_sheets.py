@@ -53,7 +53,8 @@ SHEETS_TIMEOUT = (5, 15)          # (connect, read) seconds for every Google API
 SHEETS_ATTEMPTS = 3
 SHEETS_BACKOFF_S = (1.0, 3.0)     # sleeps between attempts
 RETRY_HTTP_CODES = {429, 500, 502, 503, 504}
-SYNC_EVERY_S = int(os.getenv("DOCUBRIDGE_SHEETS_SYNC_S", "60") or 60)
+# fallback sweep only (new rows are exported at once by export_shipment_async); rare for Neon Free
+SYNC_EVERY_S = max(30, int(os.getenv("DOCUBRIDGE_SHEETS_SYNC_S", "1800") or 1800))
 SYNC_BATCH = 50
 
 _ws_cache = None

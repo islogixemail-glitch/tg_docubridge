@@ -469,13 +469,21 @@ def db_ping() -> bool:
     return bool(db_run("health", _do, default=False))
 
 
+def _db_check_requested() -> bool:
+    v = (request.args.get("db") or "").strip().lower()
+    return v in ("1", "true", "yes", "on")
+
+
 @app.route("/health", methods=["GET"])
 def health():
-    db_ok = db_ping()
+    """Liveness for Render / UptimeRobot. Never touches Postgres by default so the
+    pings do not wake Neon (scale-to-zero). /health?db=1 adds an explicit SELECT 1."""
+    check_db = _db_check_requested()
+    db_ok = db_ping() if check_db else None
     rem = reminder_health()
     st = startup_status()
-    ok = db_ok and rem != "dead" and st["webhook"]
-    body = {"ok": ok, "db": db_ok, "reminders": rem, "webhook": st["webhook"],
+    ok = (db_ok is not False) and rem != "dead" and st["webhook"]
+    body = {"ok": ok, "db": db_ok if check_db else "skipped", "reminders": rem, "webhook": st["webhook"],
             "tables": st["tables"], "sheets": sheets_health(), "notify": notify_health(),
             "pid": os.getpid()}
     return jsonify(body), (200 if ok else 503)

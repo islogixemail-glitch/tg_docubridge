@@ -304,7 +304,7 @@ class TestHealth(unittest.TestCase):
         with mock.patch.object(h, "db_ping", return_value=db), \
                 mock.patch.object(h, "reminder_health", return_value=rem_state), \
                 mock.patch.object(h, "startup_status", return_value={"tables": True, "webhook": webhook}):
-            r = h.app.test_client().get("/health")
+            r = h.app.test_client().get("/health?db=1")
         return r.status_code, r.get_json()
 
     def test_ok(self):
