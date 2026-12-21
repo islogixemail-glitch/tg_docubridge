@@ -5,6 +5,7 @@
 Path: оффер → [Расчёт 1/2] тип → [2/2] вес → цена → «Оформить» →
 [Шаг 1–4 из 4] город отправки → город доставки → имя → телефон → подтверждение.
 """
+from docubridge_funnel_log import log_funnel, route_key
 from typing import Dict, Optional
 
 from docubridge_runtime import *  # noqa: F401,F403
@@ -130,6 +131,7 @@ def prompt_step(chat_id: int, state: str, data: Dict, prefix: Optional[str] = No
     msg = head + text
     save_message(chat_id, None, msg)
     if state == "quote_shown":
+        log_funnel("quote", chat_id=chat_id, route=route_key(data), lang=lang)
         send_quote_message(chat_id, msg, lang)
         return
     bot.send_message(chat_id, msg, reply_markup=kb)

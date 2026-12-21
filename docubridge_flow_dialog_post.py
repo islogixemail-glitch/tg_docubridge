@@ -13,6 +13,7 @@ import docubridge_next_steps as ns
 from docubridge_handoff import request_handoff
 import docubridge_lang as lang_mod
 from docubridge_texts import t as tr
+from docubridge_funnel_log import log_funnel, route_key
 
 
 def handle_answer_post(chat_id: int, text: str, state: str, data: Dict) -> None:
@@ -49,6 +50,8 @@ def handle_answer_post(chat_id: int, text: str, state: str, data: Dict) -> None:
             bot.send_message(chat_id, err, reply_markup=confirm_keyboard())
             return
         data["ticket"] = ticket
+        log_funnel("order", chat_id=chat_id, order_id=ticket, route=route_key(data),
+                   payload=data.get("ref") or data.get("source_key") or "none")
 
         notify_admin_lead(chat_id, data)
         try:
