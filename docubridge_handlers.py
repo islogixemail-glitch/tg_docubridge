@@ -32,6 +32,9 @@ from docubridge_site_leads import ensure_site_leads_tables
 
 # ------------ Handlers ------------
 
+from docubridge_funnel_log import log_update  # noqa: E402
+
+
 @bot.message_handler(commands=["start"])
 def start(message):
     parts = (message.text or "").split(maxsplit=1)
@@ -243,6 +246,7 @@ def _handle_update_json(json_data) -> None:
     update = Update.de_json(json_data)
     update_id = update.update_id
     print(f"[Webhook] Received update_id: {update_id}")
+    log_update(update)   # [FUNNEL] stdout line, no DB
     chat_id = _update_chat_id(update)
     pre = check_update_and_state(update_id, chat_id) if chat_id is not None else None
     processed = pre[0] if pre is not None else is_update_processed(update_id)
